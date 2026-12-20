@@ -22,6 +22,11 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
-.env 
-"backend/db/secureapp.db" 
-"backend/uploads/" 
+
+# Secrets, local data, tooling
+.env
+backend/.env
+backend/db/*.db
+backend/uploads/*
+!backend/uploads/.gitkeep
+.vite/
