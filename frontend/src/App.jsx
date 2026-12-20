@@ -239,17 +239,15 @@ function TeacherDashboard({ user }) {
   // fetch all grades when the grades tab is active
   useEffect(() => {
     if (tab !== "grades") return;
-    setGradesErr("");
     apiFetch("/grades")
-      .then((data) => setGrades(data.grades || []))
+      .then((data) => { setGradesErr(""); setGrades(data.grades || []); })
       .catch((e) => setGradesErr(e.message));
   }, [tab]);
 
     useEffect(() => {
     if (tab !== "students") return;
-    setStudentsErr("");
     apiFetch("/users/students")
-      .then((data) => setStudents(data.users || []))
+      .then((data) => { setStudentsErr(""); setStudents(data.users || []); })
       .catch((e) => setStudentsErr(e.message));
   }, [tab]);
 
