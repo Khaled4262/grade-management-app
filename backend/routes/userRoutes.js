@@ -1,80 +1,64 @@
 const express = require("express");
-const bcrypt = require("bcrypt");
-const crypto = require("crypto");
-const { body, validationResult, param } = require("express-validator");
+const { body, param } = require("express-validator");
 const db = require("../db/database");
 const { requireAdmin, requireTeacherOrAdmin } = require("../middleware/authMiddleware");
-const { logAudit } = require("../utils/audit");
+const { issueActivation, revokeActivations } = require("../utils/activation");
+const { writeAudit } = require("../utils/audit");
+const { UNSET_PASSWORD } = require("../utils/passwords");
+const { validate } = require("../utils/validation");
 
 const router = express.Router();
 
-router.get("/", requireAdmin, (req, res) => {
-  db.all(
+const userId = param("id").isInt({ min: 1 }).withMessage("User id must be an integer").toInt();
+
+router.get("/", requireAdmin, async (req, res) => {
+  const users = await db.all(
     `SELECT
        id,
-       full_name,
+       full_name AS name,
        email,
        role,
        status,
+       password_hash = ? AS awaitingActivation,
        date(created_at) AS joined
      FROM users
-     ORDER BY created_at DESC`,
-    [],
-    (err, rows) => {
-      if (err) {
-        console.error("Fetch users error:", err.message);
-        return res.status(500).json({
-          message: "Could not fetch users"
-        });
-      }
-
-      return res.json({
-        users: rows.map((user) => ({
-          id: user.id,
-          name: user.full_name,
-          email: user.email,
-          role: user.role,
-          status: user.status,
-          joined: user.joined
-        }))
-      });
-    }
+     ORDER BY created_at DESC, id DESC`,
+    [UNSET_PASSWORD]
   );
+
+  return res.json({
+    users: users.map((user) => ({
+      ...user,
+      awaitingActivation: Boolean(user.awaitingActivation)
+    }))
+  });
 });
 
-router.get("/students", requireTeacherOrAdmin, (req, res) => {
-  db.all(
+router.get("/students", requireTeacherOrAdmin, async (req, res) => {
+  // Teachers see students of their own classes, and only those shared classes.
+  const isTeacher = req.user.role === "teacher";
+  const users = await db.all(
     `SELECT
-       id,
-       full_name,
-       email,
-       role,
-       status,
-       date(created_at) AS joined
-     FROM users
-     WHERE role = 'student'
-     ORDER BY full_name ASC`,
-    [],
-    (err, rows) => {
-      if (err) {
-        console.error("Fetch students error:", err.message);
-        return res.status(500).json({
-          message: "Could not fetch students"
-        });
-      }
-
-      return res.json({
-        users: rows.map((user) => ({
-          id: user.id,
-          name: user.full_name,
-          email: user.email,
-          role: user.role,
-          status: user.status,
-          joined: user.joined
-        }))
-      });
-    }
+       u.id,
+       u.full_name AS name,
+       u.email,
+       u.role,
+       u.status,
+       date(u.created_at) AS joined,
+       json_group_array(c.name) FILTER (WHERE c.name IS NOT NULL) AS classes
+     FROM users u
+     LEFT JOIN class_students s ON s.student_id = u.id
+     LEFT JOIN classes c ON c.id = s.class_id
+     ${isTeacher ? "JOIN class_teachers t ON t.class_id = c.id AND t.teacher_id = ?" : ""}
+     WHERE u.role = 'student'
+     GROUP BY u.id
+     ORDER BY u.full_name ASC, u.id ASC`,
+    isTeacher ? [req.user.id] : []
   );
+
+  return res.json({
+    users: users.map((user) => ({ ...user, classes: JSON.parse(user.classes).sort() }))
+  });
 });
 
 router.post(
@@ -82,138 +66,161 @@ router.post(
   requireAdmin,
   [
     body("name")
+      .isString()
+      .withMessage("Name is required")
       .trim()
       .notEmpty()
       .withMessage("Name is required"),
     body("email")
       .isEmail()
-      .normalizeEmail()
-      .withMessage("Valid email is required"),
+      .withMessage("Valid email is required")
+      .normalizeEmail(),
     body("role")
       .isIn(["student", "teacher", "admin"])
       .withMessage("Role must be student, teacher, or admin")
   ],
+  validate,
   async (req, res) => {
-    const errors = validationResult(req);
+    const { name, email, role } = req.body;
 
-    if (!errors.isEmpty()) {
-      return res.status(400).json({
-        message: "Validation failed",
-        errors: errors.array()
-      });
-    }
+    const created = await db.transaction(async (tx) => {
+      if (await tx.get("SELECT id FROM users WHERE email = ?", [email])) {
+        return null;
+      }
 
-    try {
-      const { name, email, role } = req.body;
-      const tempPassword = `Temp@${crypto.randomBytes(4).toString("hex")}A1`;
-      const hashedPassword = await bcrypt.hash(tempPassword, 12);
-
-      db.run(
+      const { lastID } = await tx.run(
         `INSERT INTO users (full_name, email, password_hash, role, status)
-         VALUES (?, ?, ?, ?, 'active')`,
-        [name.trim(), email, hashedPassword, role],
-        function (err) {
-          if (err) {
-            if (err.message.includes("UNIQUE")) {
-              return res.status(409).json({
-                message: "An account with that email already exists"
-              });
-            }
-
-            console.error("Create user error:", err.message);
-            return res.status(500).json({
-              message: "Could not create user"
-            });
-          }
-
-          logAudit({
-            userEmail: req.session.user.email,
-            action: "Admin create user",
-            status: "success",
-            ipAddress: req.ip
-          });
-
-          return res.status(201).json({
-            message: "User created successfully",
-            user: {
-              id: this.lastID,
-              name: name.trim(),
-              email,
-              role,
-              status: "active"
-            },
-            temporaryPassword: tempPassword
-          });
-        }
+         VALUES (?, ?, ?, ?, 'pending')`,
+        [name, email, UNSET_PASSWORD, role]
       );
-    } catch (error) {
-      console.error("Create user hash error:", error);
-      return res.status(500).json({
-        message: "Server error"
+      const activation = await issueActivation(tx, lastID, req.user.id);
+
+      await writeAudit(tx, {
+        userEmail: req.user.email,
+        action: "Admin create user",
+        status: "success",
+        ipAddress: req.ip,
+        target: { id: lastID, email },
+        details: `role=${role}`
+      });
+
+      return { id: lastID, activation };
+    });
+
+    if (!created) {
+      return res.status(409).json({
+        message: "An account with that email already exists"
       });
     }
+
+    return res.status(201).json({
+      message: "User created. Send them the activation link so they can set a password.",
+      user: {
+        id: created.id,
+        name,
+        email,
+        role,
+        status: "pending"
+      },
+      activation: created.activation
+    });
   }
 );
+
+router.post("/:id/activation", requireAdmin, [userId], validate, async (req, res) => {
+  const outcome = await db.transaction(async (tx) => {
+    const target = await tx.get("SELECT id, email, status, password_hash FROM users WHERE id = ?", [
+      req.params.id
+    ]);
+
+    if (!target) {
+      return { status: 404, body: { message: "User not found" } };
+    }
+
+    if (target.password_hash !== UNSET_PASSWORD || target.status !== "pending") {
+      return {
+        status: 409,
+        body: { message: "Only accounts waiting for activation can get a new link" }
+      };
+    }
+
+    const activation = await issueActivation(tx, target.id, req.user.id);
+
+    await writeAudit(tx, {
+      userEmail: req.user.email,
+      action: "Activation link reissue",
+      status: "success",
+      ipAddress: req.ip,
+      target
+    });
+
+    return {
+      status: 201,
+      body: { message: "New activation link created. Earlier links no longer work.", activation }
+    };
+  });
+
+  return res.status(outcome.status).json(outcome.body);
+});
 
 router.patch(
   "/:id/status",
   requireAdmin,
   [
-    param("id").isInt().withMessage("User id must be an integer"),
+    userId,
     body("status")
       .isIn(["active", "suspended", "pending"])
       .withMessage("Status must be active, suspended, or pending")
   ],
-  (req, res) => {
-    const errors = validationResult(req);
-
-    if (!errors.isEmpty()) {
-      return res.status(400).json({
-        message: "Validation failed",
-        errors: errors.array()
-      });
-    }
-
-    const userId = Number(req.params.id);
+  validate,
+  async (req, res) => {
     const { status } = req.body;
 
-    if (req.session.user.id === userId) {
+    if (req.user.id === req.params.id) {
       return res.status(400).json({
         message: "You cannot change your own account status"
       });
     }
 
-    db.run(
-      `UPDATE users
-       SET status = ?
-       WHERE id = ?`,
-      [status, userId],
-      function (err) {
-        if (err) {
-          console.error("Update status error:", err.message);
-          return res.status(500).json({
-            message: "Could not update user status"
-          });
-        }
+    // The status change and its audit entry are saved together or not at all.
+    const outcome = await db.transaction(async (tx) => {
+      const target = await tx.get(
+        "SELECT id, email, role, status, password_hash FROM users WHERE id = ?",
+        [req.params.id]
+      );
 
-        if (this.changes === 0) {
-          return res.status(404).json({
-            message: "User not found"
-          });
-        }
-
-        logAudit({
-          userEmail: req.session.user.email,
-          action: `Admin status change to ${status}`,
-          status: "success",
-          ipAddress: req.ip
-        });
-
-        return res.json({
-          message: "User status updated successfully"
-        });
+      if (!target) {
+        return { status: 404, message: "User not found" };
       }
-    );
+
+      if (status === "active" && target.password_hash === UNSET_PASSWORD) {
+        return {
+          status: 409,
+          message: "This user has not set a password yet. Send them an activation link instead."
+        };
+      }
+
+      await tx.run("UPDATE users SET status = ? WHERE id = ?", [status, target.id]);
+
+      if (status === "suspended") {
+        await revokeActivations(tx, target.id);
+      }
+
+      const approved = target.status === "pending" && status === "active";
+
+      await writeAudit(tx, {
+        userEmail: req.user.email,
+        action: approved ? "Account approval" : `Admin status change to ${status}`,
+        status: "success",
+        ipAddress: req.ip,
+        target,
+        details: `role=${target.role} from=${target.status} to=${status}`
+      });
+
+      return { status: 200, message: "User status updated successfully" };
+    });
+
+    return res.status(outcome.status).json({ message: outcome.message });
   }
 );
 

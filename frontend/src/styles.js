@@ -1,0 +1,21 @@
+// ── Base styles ───────────────────────────────────────────────────────────────
+export const css = {
+  app:    { minHeight:"100vh", background:"#0b0f1a", color:"#c9d1e0", fontFamily:"'IBM Plex Sans',sans-serif" },
+  nav:    { background:"#0d1220", borderBottom:"1px solid #1e2d45", padding:"0 2rem", display:"flex", alignItems:"center", height:56, gap:16 },
+  brand:  { fontFamily:"'IBM Plex Mono',monospace", fontSize:15, fontWeight:700, color:"#38bdf8", marginRight:"auto" },
+  main:   { display:"flex", alignItems:"center", justifyContent:"center", minHeight:"calc(100vh - 56px)", padding:"2rem 1rem" },
+  card:   { background:"#0d1220", border:"1px solid #1e2d45", borderRadius:14, padding:"2rem", width:"100%", maxWidth:440 },
+  label:  { display:"block", fontSize:11, fontWeight:700, color:"#546e8a", letterSpacing:"0.07em", textTransform:"uppercase", marginBottom:6 },
+  input:  { width:"100%", background:"#0b0f1a", border:"1px solid #1e2d45", borderRadius:8, padding:"10px 14px", color:"#c9d1e0", fontSize:14, fontFamily:"inherit", outline:"none", boxSizing:"border-box" },
+  btn:    { width:"100%", background:"#0ea5e9", border:"none", borderRadius:8, padding:"11px 0", color:"#fff", fontSize:14, fontWeight:600, cursor:"pointer", fontFamily:"inherit" },
+  btnSm:  { background:"none", border:"1px solid #1e3a52", borderRadius:6, padding:"6px 14px", color:"#64a0c8", fontSize:12, cursor:"pointer", fontFamily:"inherit" },
+  btnRed: { background:"none", border:"1px solid #7f1d1d", borderRadius:6, padding:"6px 14px", color:"#f87171", fontSize:12, cursor:"pointer", fontFamily:"inherit" },
+  err:    { padding:"10px 14px", borderRadius:8, fontSize:13, marginBottom:16, background:"rgba(226,75,74,0.1)", border:"1px solid #7f1d1d", color:"#f87171" },
+  ok:     { padding:"10px 14px", borderRadius:8, fontSize:13, marginBottom:16, background:"rgba(29,158,117,0.1)", border:"1px solid #0f6e56", color:"#34d399" },
+  warn:   { padding:"10px 14px", borderRadius:8, fontSize:13, marginBottom:16, background:"rgba(239,159,39,0.1)", border:"1px solid #854f0b", color:"#fbbf24" },
+  th:     { textAlign:"left", padding:"8px 14px", fontSize:11, fontWeight:700, letterSpacing:"0.06em", textTransform:"uppercase", color:"#546e8a", borderBottom:"1px solid #1e2d45" },
+  td:     { padding:"9px 14px", borderBottom:"1px solid #111827", color:"#c9d1e0", fontSize:13 },
+  tab:    (a) => ({ flex:1, padding:"8px 0", border:"none", borderRadius:7, cursor:"pointer", fontFamily:"inherit", fontSize:13, fontWeight:600, background:a?"#0ea5e9":"none", color:a?"#fff":"#546e8a" }),
+  badge:  (c) => ({ display:"inline-block", fontSize:11, fontWeight:700, letterSpacing:"0.06em", textTransform:"uppercase", padding:"2px 9px", borderRadius:99, background:{cyan:"rgba(14,165,233,0.15)",green:"rgba(29,158,117,0.15)",amber:"rgba(239,159,39,0.15)",red:"rgba(226,75,74,0.15)"}[c]||"", color:{cyan:"#38bdf8",green:"#34d399",amber:"#fbbf24",red:"#f87171"}[c]||"" }),
+  note:   { fontSize:11, color:"#2d4a63", marginTop:6 },
+};

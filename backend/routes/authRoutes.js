@@ -1,62 +1,61 @@
 const express = require("express");
-const bcrypt = require("bcrypt");
-const rateLimit = require("express-rate-limit");
-const { body, validationResult } = require("express-validator");
+const { ipKeyGenerator } = require("express-rate-limit");
+const { body } = require("express-validator");
 const db = require("../db/database");
-const { requireAuth } = require("../middleware/authMiddleware");
-const { logAudit } = require("../utils/audit");
+const {
+  requireAuth,
+  startSession,
+  endSession,
+  publicUser
+} = require("../middleware/authMiddleware");
+const { logAudit, writeAudit } = require("../utils/audit");
+const { findActivation } = require("../utils/activation");
+const passwords = require("../utils/passwords");
+const { AttemptLimiter, limitBySource, refuse, MINUTE } = require("../utils/throttle");
+const { validate, strongPassword } = require("../utils/validation");
 
 const router = express.Router();
 
-const loginLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 50,
-  message: {
-    message: "Too many login attempts. Please try again later."
-  },
-  standardHeaders: true,
-  legacyHeaders: false
-});
+// Password hashing is deliberately slow, so every route that hashes has a cap.
+const loginSourceLimit = limitBySource({ windowMs: MINUTE, max: 50 });
+const registerSourceLimit = limitBySource({ windowMs: 15 * MINUTE, max: 20 });
+const activateSourceLimit = limitBySource({ windowMs: 15 * MINUTE, max: 20 });
+const passwordSourceLimit = limitBySource({ windowMs: 15 * MINUTE, max: 20 });
+
+// Five tries per account from one address. The higher account-wide limit slows
+// guessing spread over many addresses without letting one address lock out the
+// account's owner.
+const loginPairLimit = new AttemptLimiter({ limit: 5 });
+const loginAccountLimit = new AttemptLimiter({ limit: 50 });
+const passwordChangeLimit = new AttemptLimiter({ limit: 5 });
+
+const isUniqueViolation = (err) =>
+  err.code === "SQLITE_CONSTRAINT" && err.message.includes("UNIQUE");
 
 router.post(
   "/register",
+  registerSourceLimit,
   [
     body("name")
+      .isString()
+      .withMessage("Name is required")
       .trim()
       .notEmpty()
       .withMessage("Name is required"),
     body("email")
       .isEmail()
-      .normalizeEmail()
-      .withMessage("Invalid email format"),
+      .withMessage("Invalid email format")
+      .normalizeEmail(),
     body("role")
       .isIn(["student", "teacher"])
       .withMessage("Role must be student or teacher"),
-    body("password")
-      .isLength({ min: 12 })
-      .withMessage("Password must be at least 12 characters")
-      .matches(/[A-Z]/)
-      .withMessage("Password must contain at least one uppercase letter")
-      .matches(/[a-z]/)
-      .withMessage("Password must contain at least one lowercase letter")
-      .matches(/[0-9]/)
-      .withMessage("Password must contain at least one number")
-      .matches(/[^A-Za-z0-9]/)
-      .withMessage("Password must contain at least one symbol"),
+    strongPassword("password"),
     body("confirmPassword")
       .notEmpty()
       .withMessage("Confirm password is required")
   ],
+  validate,
   async (req, res) => {
-    const errors = validationResult(req);
-
-    if (!errors.isEmpty()) {
-      return res.status(400).json({
-        message: "Validation failed",
-        errors: errors.array()
-      });
-    }
-
     const { name, email, role, password, confirmPassword } = req.body;
 
     if (password !== confirmPassword) {
@@ -65,290 +64,272 @@ router.post(
       });
     }
 
-    try {
-      const hashedPassword = await bcrypt.hash(password, 12);
-
-      db.run(
-        `INSERT INTO users (full_name, email, password_hash, role, status)
-         VALUES (?, ?, ?, ?, 'active')`,
-        [name.trim(), email, hashedPassword, role],
-        function (err) {
-          if (err) {
-            if (err.message.includes("UNIQUE")) {
-              return res.status(409).json({
-                message: "An account with that email already exists"
-              });
-            }
-
-            console.error("Register error:", err.message);
-            return res.status(500).json({
-              message: "Could not create account"
-            });
-          }
-
-          logAudit({
-            userEmail: email,
-            action: "Register",
-            status: "success",
-            ipAddress: req.ip
-          });
-
-          return res.status(201).json({
-            message: "Account created successfully. You can now sign in."
-          });
-        }
-      );
-    } catch (error) {
-      console.error("Register hash error:", error);
-      return res.status(500).json({
-        message: "Server error"
+    const emailTaken = () =>
+      res.status(409).json({
+        message: "An account with that email already exists"
       });
+
+    if (await db.get("SELECT id FROM users WHERE email = ?", [email])) {
+      return emailTaken();
     }
+
+    const status = role === "teacher" ? "pending" : "active";
+    const passwordHash = await passwords.hash(password);
+
+    try {
+      await db.run(
+        `INSERT INTO users (full_name, email, password_hash, role, status)
+         VALUES (?, ?, ?, ?, ?)`,
+        [name, email, passwordHash, role, status]
+      );
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        return emailTaken();
+      }
+
+      throw err;
+    }
+
+    await logAudit({
+      userEmail: email,
+      action: "Register",
+      status: "success",
+      ipAddress: req.ip,
+      details: `role=${role} account=${status}`
+    });
+
+    return res.status(201).json({
+      status,
+      message:
+        status === "pending"
+          ? "Teacher request received. You can sign in once an administrator approves it."
+          : "Account created successfully. You can now sign in."
+    });
   }
 );
 
 router.post(
   "/login",
-  loginLimiter,
+  loginSourceLimit,
   [
     body("email")
       .isEmail()
-      .normalizeEmail()
-      .withMessage("Invalid email format"),
+      .withMessage("Invalid email format")
+      .normalizeEmail(),
     body("password")
+      .isString()
+      .withMessage("Password is required")
       .notEmpty()
       .withMessage("Password is required")
   ],
-  (req, res) => {
-    const errors = validationResult(req);
+  validate,
+  async (req, res) => {
+    const { email, password } = req.body;
+    const pairKey = `${ipKeyGenerator(req.ip)}|${email}`;
+    const audit = (status) =>
+      logAudit({
+        userEmail: email,
+        action: "Login",
+        status,
+        ipAddress: req.ip
+      });
 
-    if (!errors.isEmpty()) {
-      return res.status(400).json({
-        message: "Validation failed",
-        errors: errors.array()
+    const waitSeconds = loginPairLimit.take(pairKey) || loginAccountLimit.take(email);
+
+    if (waitSeconds) {
+      await audit("blocked_rate_limit");
+      return refuse(res, waitSeconds);
+    }
+
+    const user = await db.get("SELECT * FROM users WHERE email = ?", [email]);
+    const match = Boolean(user) && (await passwords.verify(password, user.password_hash));
+
+    if (!match) {
+      await audit("failed");
+      return res.status(401).json({
+        message: "Invalid credentials"
       });
     }
 
-    const { email, password } = req.body;
-    const ipAddress = req.ip;
+    loginPairLimit.clear(pairKey);
+    loginAccountLimit.refund(email);
 
-    db.get(
-      "SELECT * FROM users WHERE email = ?",
-      [email],
-      async (err, user) => {
-        if (err) {
-          console.error("Login DB error:", err.message);
-          return res.status(500).json({
-            message: "Server error"
-          });
-        }
+    // Checked after the password, so only the owner learns the account status.
+    if (user.status !== "active") {
+      await audit(`blocked_${user.status}`);
+      return res.status(403).json({
+        message:
+          user.status === "pending" ? "Account pending admin approval" : "Account is suspended"
+      });
+    }
 
-        if (!user) {
-          logAudit({
-            userEmail: email,
-            action: "Login",
-            status: "failed",
-            ipAddress
-          });
+    await startSession(req, res, user);
+    await audit("success");
 
-          return res.status(401).json({
-            message: "Invalid credentials"
-          });
-        }
-
-        if (user.status === "pending") {
-          logAudit({
-            userEmail: email,
-            action: "Login",
-            status: "blocked_pending",
-            ipAddress
-          });
-
-          return res.status(403).json({
-            message: "Account pending admin approval"
-          });
-        }
-
-        if (user.status === "suspended") {
-          logAudit({
-            userEmail: email,
-            action: "Login",
-            status: "blocked_suspended",
-            ipAddress
-          });
-
-          return res.status(403).json({
-            message: "Account is suspended"
-          });
-        }
-
-        const match = await bcrypt.compare(password, user.password_hash);
-
-        if (!match) {
-          logAudit({
-            userEmail: email,
-            action: "Login",
-            status: "failed",
-            ipAddress
-          });
-
-          return res.status(401).json({
-            message: "Invalid credentials"
-          });
-        }
-
-        req.session.regenerate((sessionErr) => {
-          if (sessionErr) {
-            console.error("Session regeneration error:", sessionErr);
-            return res.status(500).json({
-              message: "Session error"
-            });
-          }
-
-          req.session.user = {
-            id: user.id,
-            name: user.full_name,
-            email: user.email,
-            role: user.role,
-            status: user.status
-          };
-
-          logAudit({
-            userEmail: email,
-            action: "Login",
-            status: "success",
-            ipAddress
-          });
-
-          return res.json({
-            message: "Login successful",
-            user: req.session.user
-          });
-        });
-      }
-    );
+    return res.json({
+      message: "Login successful",
+      user: publicUser(user)
+    });
   }
 );
 
-router.post("/logout", requireAuth, (req, res) => {
-  const email = req.session.user.email;
-  const ipAddress = req.ip;
+router.post(
+  "/activate",
+  activateSourceLimit,
+  [
+    body("token")
+      .isString()
+      .withMessage("Activation link is required")
+      .notEmpty()
+      .withMessage("Activation link is required"),
+    strongPassword("password"),
+    body("confirmPassword")
+      .notEmpty()
+      .withMessage("Confirm password is required")
+  ],
+  validate,
+  async (req, res) => {
+    const { token, password, confirmPassword } = req.body;
 
-  req.session.destroy((err) => {
-    if (err) {
-      console.error("Logout error:", err);
-      return res.status(500).json({
-        message: "Could not log out"
+    if (password !== confirmPassword) {
+      return res.status(400).json({
+        message: "Passwords do not match"
       });
     }
 
-    logAudit({
-      userEmail: email,
-      action: "Logout",
-      status: "success",
-      ipAddress
+    const refused = () =>
+      res.status(400).json({
+        message: "This activation link is invalid, used or expired. Ask an administrator for a new one."
+      });
+
+    if (!(await findActivation(db, token))) {
+      return refused();
+    }
+
+    const passwordHash = await passwords.hash(password);
+
+    // Checked again inside the transaction, so a link works only once.
+    const activated = await db.transaction(async (tx) => {
+      const activation = await findActivation(tx, token);
+
+      if (!activation) {
+        return false;
+      }
+
+      await tx.run("UPDATE activation_tokens SET used_at = ? WHERE id = ?", [
+        Date.now(),
+        activation.id
+      ]);
+      await tx.run("UPDATE users SET password_hash = ?, status = 'active' WHERE id = ?", [
+        passwordHash,
+        activation.user_id
+      ]);
+      await writeAudit(tx, {
+        userEmail: activation.email,
+        action: "Account activation",
+        status: "success",
+        ipAddress: req.ip
+      });
+
+      return true;
     });
 
-    res.clearCookie("connect.sid");
+    if (!activated) {
+      return refused();
+    }
+
     return res.json({
-      message: "Logout successful"
+      message: "Password set. You can now sign in."
     });
+  }
+);
+
+router.post("/logout", requireAuth, async (req, res) => {
+  await endSession(req, res);
+  await logAudit({
+    userEmail: req.user.email,
+    action: "Logout",
+    status: "success",
+    ipAddress: req.ip
+  });
+
+  res.removeHeader("X-Session-Expires-In");
+  return res.json({
+    message: "Logout successful"
   });
 });
 
 router.get("/me", requireAuth, (req, res) => {
   return res.json({
-    user: req.session.user
+    user: req.user
   });
 });
 
 router.post(
   "/change-password",
   requireAuth,
+  passwordSourceLimit,
   [
     body("oldPassword")
+      .isString()
+      .withMessage("Old password is required")
       .notEmpty()
       .withMessage("Old password is required"),
-    body("newPassword")
-      .isLength({ min: 12 })
-      .withMessage("New password must be at least 12 characters")
-      .matches(/[A-Z]/)
-      .withMessage("New password must contain at least one uppercase letter")
-      .matches(/[a-z]/)
-      .withMessage("New password must contain at least one lowercase letter")
-      .matches(/[0-9]/)
-      .withMessage("New password must contain at least one number")
-      .matches(/[^A-Za-z0-9]/)
-      .withMessage("New password must contain at least one symbol")
+    strongPassword("newPassword", "New password")
   ],
-  (req, res) => {
-    const errors = validationResult(req);
+  validate,
+  async (req, res) => {
+    const { oldPassword, newPassword } = req.body;
+    const audit = (status) =>
+      logAudit({
+        userEmail: req.user.email,
+        action: "Password change",
+        status,
+        ipAddress: req.ip
+      });
 
-    if (!errors.isEmpty()) {
-      return res.status(400).json({
-        message: "Validation failed",
-        errors: errors.array()
+    const waitSeconds = passwordChangeLimit.take(req.user.id);
+
+    if (waitSeconds) {
+      await audit("blocked_rate_limit");
+      return refuse(res, waitSeconds);
+    }
+
+    const { password_hash: currentHash } = await db.get(
+      "SELECT password_hash FROM users WHERE id = ?",
+      [req.user.id]
+    );
+
+    if (!(await passwords.verify(oldPassword, currentHash))) {
+      await audit("failed");
+      return res.status(401).json({
+        message: "Old password is incorrect"
       });
     }
 
-    const userEmail = req.session.user.email;
-    const ipAddress = req.ip;
-    const { oldPassword, newPassword } = req.body;
+    const newHash = await passwords.hash(newPassword);
 
-    db.get("SELECT * FROM users WHERE email = ?", [userEmail], async (err, user) => {
-      if (err) {
-        console.error("Change password lookup error:", err.message);
-        return res.status(500).json({
-          message: "Server error"
-        });
-      }
+    // Matching the old hash stops two overlapping changes from both succeeding.
+    // The database trigger ends every session of this user.
+    const { changes } = await db.run(
+      "UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?",
+      [newHash, req.user.id, currentHash]
+    );
 
-      if (!user) {
-        return res.status(404).json({
-          message: "User not found"
-        });
-      }
+    if (changes === 0) {
+      await audit("failed");
+      return res.status(409).json({
+        message: "The password was changed by another request. Please sign in again."
+      });
+    }
 
-      const match = await bcrypt.compare(oldPassword, user.password_hash);
+    passwordChangeLimit.clear(req.user.id);
+    await endSession(req, res);
+    await audit("success");
 
-      if (!match) {
-        logAudit({
-          userEmail,
-          action: "Password change",
-          status: "failed",
-          ipAddress
-        });
-
-        return res.status(401).json({
-          message: "Old password is incorrect"
-        });
-      }
-
-      const hashedPassword = await bcrypt.hash(newPassword, 12);
-
-      db.run(
-        "UPDATE users SET password_hash = ? WHERE email = ?",
-        [hashedPassword, userEmail],
-        function (updateErr) {
-          if (updateErr) {
-            console.error("Change password update error:", updateErr.message);
-            return res.status(500).json({
-              message: "Could not update password"
-            });
-          }
-
-          logAudit({
-            userEmail,
-            action: "Password change",
-            status: "success",
-            ipAddress
-          });
-
-          return res.json({
-            message: "Password changed successfully"
-          });
-        }
-      );
+    res.removeHeader("X-Session-Expires-In");
+    return res.json({
+      message: "Password changed successfully. Please sign in again."
     });
   }
 );
